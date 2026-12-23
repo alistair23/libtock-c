@@ -18,6 +18,25 @@ make sure you consider regulatory duty cycles and TTN's Fair Usage Policy,
 for example don't drop the delay in the loop, otherwise you will break the
 TTN Fair Usage Policy.
 
+## Payload
+
+Sensor data is sent using the Cayenne LPP format (see
+`cayennelpp-decoder.js`), only including the sensors that are present:
+
+| Field          | Value                                                      |
+|----------------|------------------------------------------------------------|
+| `temperature_0`| Temperature in degrees Celsius                             |
+| `humidity_0`   | Relative humidity in %                                     |
+| `humidity_1`   | Soil moisture in %                                         |
+| `analog_0`     | Rainfall in the last hour, in mm                           |
+| `analog_1`     | Rainfall in the last 24 hours, in mm                       |
+| `analog_2`     | Lightning strikes detected since the last transmission     |
+| `analog_3`     | Closest estimated storm distance for those strikes, in km  |
+
+The lightning fields are only sent when strikes have been detected, and a
+transmission is always made when they have been. `analog_3` is omitted if
+all the storms were out of the sensor's range.
+
 ## Example Output
 
 The output should look something like this.

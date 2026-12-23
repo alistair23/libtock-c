@@ -14,6 +14,7 @@
 
 // Include some libtock-c helpers
 #include <libtock-sync/sensors/humidity.h>
+#include <libtock-sync/sensors/lightning.h>
 #include <libtock-sync/sensors/moisture.h>
 #include <libtock-sync/sensors/rainfall.h>
 #include <libtock-sync/sensors/temperature.h>
@@ -31,7 +32,7 @@ uint8_t nwkKey[16] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
 const LoRaWANBand_t* Region = &AU915;
 const uint8_t subBand       = 2;
 
-#define MAX_PAYLOAD_SIZE 20
+#define MAX_PAYLOAD_SIZE 28
 
 #define JOIN_EUI_KEY_LEN  8
 uint8_t join_eui_key_buf[JOIN_EUI_KEY_LEN] = "joinEUI";
@@ -56,6 +57,89 @@ uint8_t kv_data_buf[KV_DATA_LEN];
 
 uint8_t internal_nonce_data_buf[RADIOLIB_LORAWAN_NONCES_BUF_SIZE];
 uint8_t internal_session_data_buf[RADIOLIB_LORAWAN_SESSION_BUF_SIZE];
+
+// Lightning strikes detected since the last successful transmission, and the
+// current estimated storm distance (in km). The distance is updated by both
+// strikes and the sensor's distance estimation, and is
+// `LIGHTNING_NO_DISTANCE` when there is no storm in range.
+#define LIGHTNING_NO_DISTANCE UINT32_MAX
+
+// The AS3935 statistical memory depth is 15 minutes. If no strikes or distance
+// updates have occurred for this long, the storm is considered out of range.
+#define STORM_TIMEOUT_MS (15 * 60 * 1000)
+
+static uint32_t lightning_strikes   = 0;
+static uint32_t storm_distance_km   = LIGHTNING_NO_DISTANCE;
+static uint32_t last_storm_event_ms = 0;
+
+// Convert a delay in ms to an alarm duration, compensating for the board's
+// clock drift in the same way as `TockRadioLibHal::delay()`.
+static uint32_t drift_compensated_ms(uint32_t ms) {
+#if !defined(RADIOLIB_CLOCK_DRIFT_MS)
+  return ms;
+#else
+  return static_cast<uint32_t>(static_cast<uint64_t>(ms) * 1000 / (1000 + RADIOLIB_CLOCK_DRIFT_MS));
+#endif
+}
+
+// Set to end the wait between transmissions early.
+static bool wake_up = false;
+static libtock_alarm_t wait_alarm;
+
+// The SX1262 transmit burst false triggers the AS3935, so strikes detected
+// while transmitting or for this long afterwards are ignored.
+#define LIGHTNING_TX_GUARD_MS 5000
+static bool transmitting       = false;
+static uint32_t last_tx_end_ms = 0;
+
+static uint32_t now_ms(void) {
+  struct timeval tv;
+  libtock_alarm_gettimeasticks(&tv);
+  return tv.tv_sec * 1000 + tv.tv_usec / 1000;
+}
+
+static void set_storm_distance(uint32_t distance) {
+  storm_distance_km   = distance == LIBTOCK_LIGHTNING_OUT_OF_RANGE ? LIGHTNING_NO_DISTANCE : distance;
+  last_storm_event_ms = now_ms();
+}
+
+// Only count strikes detected outside of radio transmissions. This discards
+// about [TX time + LIGHTNING_TX_GUARD_MS] ms of detection time per packet.
+static void record_strike(uint32_t distance) {
+  uint32_t now = now_ms();
+  if (transmitting || now - last_tx_end_ms < LIGHTNING_TX_GUARD_MS) {
+    return;
+  }
+
+  lightning_strikes++;
+  set_storm_distance(distance);
+
+  // Transmit the strike as soon as possible
+  wake_up = true;
+}
+
+static void wait_alarm_cb(__attribute__ ((unused)) uint32_t now,
+                          __attribute__ ((unused)) uint32_t scheduled,
+                          __attribute__ ((unused)) void*    opaque) {
+  wake_up = true;
+}
+
+static void lightning_cb(returncode_t ret, uint32_t distance) {
+  if (ret != RETURNCODE_SUCCESS) {
+    // A sensor error while enabling the sensor should not cause a packet, so
+    // report it but don't count it as a strike.
+    return;
+  }
+
+  record_strike(distance);
+}
+
+static void lightning_distance_cb(uint32_t distance) {
+  set_storm_distance(distance);
+
+  // Report the new distance as soon as possible
+  wake_up = true;
+}
 
 // Retrieve the joinEUI from the Tock K/V store
 static int retrieve_join_eui(void) {
@@ -285,6 +369,10 @@ static bool within_percent(int current, int past) {
 int main(void) {
   CayenneLPP Payload(MAX_PAYLOAD_SIZE);
 
+  // Record the boot time so strikes in the first few seconds of running are
+  // not incorrectly assumed to be caused by a transmission.
+  last_tx_end_ms = now_ms();
+
   // Retrieve the LoRaWAN keys from the Tock K/V store
   if (retrieve_keys()) {
     tock_restart(1);
@@ -364,10 +452,13 @@ int main(void) {
   bool humi_exists = false;
   bool mois_exists = false;
   bool rain_exists = false;
+  bool ligtning_exists = false;
   int temp = 0, past_temp = -1;
   int humi = 0, past_humi = -1;
   int mois = 0, past_mois = -1;
   uint32_t rain = 0, past_rain = -1;
+  uint32_t past_lightning_strikes = -1;
+  uint32_t past_storm_distance_km = LIGHTNING_NO_DISTANCE;
   int loop_skip_count = 0;
 
   printf("Probing sensors.\r\n");
@@ -392,8 +483,27 @@ int main(void) {
     rain_exists = true;
   }
 
+  if (libtock_lightning_exists()) {
+    printf("Lightning sensor exists.\r\n");
+    // Strikes are counted in the background by `lightning_cb()`, including
+    // while waiting between transmissions.
+    if (libtock_lightning_set_distance_callback(lightning_distance_cb) != RETURNCODE_SUCCESS ||
+        libtock_lightning_start(lightning_cb) != RETURNCODE_SUCCESS) {
+      printf("Unable to start the lightning sensor\r\n");
+    } else {
+      ligtning_exists = true;
+    }
+  }
+
   // loop forever
   for ( ;;) {
+    // If no lightning strikes or distance updates have occurred for
+    // STORM_TIMEOUT_MS, the storm has passed out of range.
+    if (storm_distance_km != LIGHTNING_NO_DISTANCE &&
+        (now_ms() - last_storm_event_ms >= STORM_TIMEOUT_MS)) {
+      storm_distance_km = LIGHTNING_NO_DISTANCE;
+    }
+
     Payload.reset();
 
     // Read some sensor data from the board
@@ -420,29 +530,45 @@ int main(void) {
         Payload.addAnalogInput(1, (float) rain / 1000);
       }
     }
+    if (ligtning_exists) {
+      Payload.addAnalogInput(2, lightning_strikes);
+      if (storm_distance_km != LIGHTNING_NO_DISTANCE) {
+        Payload.addAnalogInput(3, storm_distance_km);
+      } else {
+        Payload.addAnalogInput(3, 0);
+      }
+    }
 
     if ((within_percent(temp, past_temp) ||
          within_percent(humi, past_humi) ||
          within_percent(mois, past_mois) ||
          within_percent(rain, past_rain) ||
+         within_percent(lightning_strikes, past_lightning_strikes) ||
+         storm_distance_km != past_storm_distance_km ||
          loop_skip_count >= 11) &&
         Payload.getSize() > 0) {
-      printf("[SX1261] Transmitting\r\n");
 
       past_temp = temp;
       past_humi = humi;
       past_mois = mois;
       past_rain = rain;
+      past_lightning_strikes = lightning_strikes;
+      past_storm_distance_km = storm_distance_km;
 
       // Avoid transmit delays if the timer wraps around by clearing the
       // next transmit schedule
       node.scheduleTransmission(0);
 
-      state = node.sendReceive(Payload.getBuffer(), Payload.getSize());
+      transmitting   = true;
+      state          = node.sendReceive(Payload.getBuffer(), Payload.getSize());
+      transmitting   = false;
+      last_tx_end_ms = now_ms();
 
       if (state >= 0) {
-        // the packet was successfully transmitted
-        printf("success!\r\n");
+        // the packet was successfully transmitted, so the reported strikes
+        // are accounted for. Strikes that arrived during the transmission
+        // (outside of the TX guard period) trigger the next packet.
+        lightning_strikes = 0;
       } else {
         printf("failed to transmit, code %d\r\n", state);
       }
@@ -458,8 +584,17 @@ int main(void) {
       loop_skip_count++;
     }
 
-    // Never transmit more than once every 10 minutes.
-    hal->delay(10 * 60 * 1000);
+    // Never transmit more than once a minute.
+    hal->delay(60 * 1000);
+
+    // Then wait for the rest of the 10 minutes, or until lightning is detected
+    // or the storm distance changes.
+    wake_up = false;
+    if (lightning_strikes == 0 && storm_distance_km == past_storm_distance_km) {
+      libtock_alarm_in_ms(drift_compensated_ms(9 * 60 * 1000), wait_alarm_cb, NULL, &wait_alarm);
+      yield_for(&wake_up);
+      libtock_alarm_ms_cancel(&wait_alarm);
+    }
   }
 
   return 0;
