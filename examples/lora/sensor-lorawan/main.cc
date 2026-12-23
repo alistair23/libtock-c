@@ -18,6 +18,7 @@
 #include <libtock-sync/sensors/moisture.h>
 #include <libtock-sync/sensors/rainfall.h>
 #include <libtock-sync/sensors/temperature.h>
+#include <libtock-sync/services/alarm.h>
 #include <libtock-sync/storage/kv.h>
 
 #include "CayenneLPP.h"
@@ -57,6 +58,8 @@ uint8_t kv_data_buf[KV_DATA_LEN];
 
 uint8_t internal_nonce_data_buf[RADIOLIB_LORAWAN_NONCES_BUF_SIZE];
 uint8_t internal_session_data_buf[RADIOLIB_LORAWAN_SESSION_BUF_SIZE];
+
+static libtock_alarm_t wdt_alarm;
 
 // Lightning strikes detected since the last successful transmission, and the
 // current estimated storm distance (in km). The distance is updated by both
@@ -350,6 +353,13 @@ static int garbage_collect(void) {
   }
 }
 
+static void wdt_alarm_cb(__attribute__ ((unused)) uint32_t now,
+                         __attribute__ ((unused)) uint32_t scheduled,
+                         __attribute__ ((unused)) void*    opaque) {
+
+  tock_restart(1);
+}
+
 static bool within_percent(int current, int past) {
   int lowest  = (past * 80) / 100;
   int highest = (past * 120) / 100;
@@ -372,6 +382,9 @@ int main(void) {
   // Record the boot time so strikes in the first few seconds of running are
   // not incorrectly assumed to be caused by a transmission.
   last_tx_end_ms = now_ms();
+
+  // Setup alarm to reset app in 1 minute
+  libtock_alarm_in_ms(1 * 60 * 1000, wdt_alarm_cb, NULL, &wdt_alarm);
 
   // Retrieve the LoRaWAN keys from the Tock K/V store
   if (retrieve_keys()) {
@@ -495,8 +508,13 @@ int main(void) {
     }
   }
 
+  libtock_alarm_ms_cancel(&wdt_alarm);
+
   // loop forever
   for ( ;;) {
+    // Setup alarm to reset app in 15 minutes
+    libtock_alarm_in_ms(15 * 60 * 1000, wdt_alarm_cb, NULL, &wdt_alarm);
+
     // If no lightning strikes or distance updates have occurred for
     // STORM_TIMEOUT_MS, the storm has passed out of range.
     if (storm_distance_km != LIGHTNING_NO_DISTANCE &&
@@ -583,6 +601,8 @@ int main(void) {
     } else {
       loop_skip_count++;
     }
+
+    libtock_alarm_ms_cancel(&wdt_alarm);
 
     // Never transmit more than once a minute.
     hal->delay(60 * 1000);
