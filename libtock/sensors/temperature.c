@@ -2,12 +2,12 @@
 #include "temperature.h"
 
 // Internal upcall for passing to the syscall driver.
-static void temperature_upcall(int                          temp,
+static void temperature_upcall(int                          status,
+                               int                          temp,
                                __attribute__ ((unused)) int unused,
-                               __attribute__ ((unused)) int unused1,
                                void*                        opaque) {
   libtock_temperature_callback cb = (libtock_temperature_callback) opaque;
-  cb(RETURNCODE_SUCCESS, temp);
+  cb(tock_status_to_returncode(status), temp);
 }
 
 bool libtock_temperature_exists(void) {

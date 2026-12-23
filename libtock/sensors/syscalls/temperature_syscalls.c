@@ -5,7 +5,7 @@ bool libtock_temperature_driver_exists(void) {
 }
 
 returncode_t libtock_temperature_set_upcall(subscribe_upcall callback, void* opaque) {
-  subscribe_return_t sval = subscribe(DRIVER_NUM_TEMPERATURE, 0, callback, opaque);
+  subscribe_return_t sval = subscribe(DRIVER_NUM_TEMPERATURE, 1, callback, opaque);
   return tock_subscribe_return_to_returncode(sval);
 }
 

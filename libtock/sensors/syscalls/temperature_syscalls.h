@@ -14,7 +14,9 @@ bool libtock_temperature_driver_exists(void);
 // units: temperature in hundredths of degrees centigrade.
 
 // Set the callback function to be called when the temperature measurement is
-// finished.
+// finished. This uses subscribe number 1, so the callback receives a
+// statuscode followed by the temperature, and is also called if the
+// measurement fails.
 //
 // callback  - pointer to function to be called
 // opaque    - pointer to data provided to the callback
